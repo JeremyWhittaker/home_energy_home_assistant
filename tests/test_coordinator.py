@@ -370,3 +370,138 @@ async def test_soc_with_wrong_units_has_no_report_age(model):
     now = datetime.now(UTC)
     reports["sensor.eg4_soc"] = state("sensor.eg4_soc", 80, unit="W", sampled_at=now)
     assert coordinator._age_minutes("sensor.eg4_soc", now) is None
+
+
+
+async def test_ev_wait_releases_for_the_morning_once_target_is_reached(model):
+    coordinator, reports = model
+    await coordinator.hass.config.async_set_time_zone("America/Phoenix")
+    now = datetime.fromisoformat("2026-12-15T21:30:00-07:00")
+    control = SimpleNamespace(enabled=True, status="Applied and verified", last_verified=now)
+    coordinator.energy_control = control
+    for entity_id, value in {
+        "input_boolean.home_energy_ev_wait_for_battery": "on",
+        "input_number.home_energy_ev_wait_soc_percent": "70",
+        "input_datetime.home_energy_ev_wait_latest": "23:30:00",
+        "input_boolean.juicebox_srp_schedule_enabled": "on",
+        "input_boolean.juicebox_srp_schedule_valid": "on",
+        "input_boolean.juicebox_srp_on_peak": "off",
+    }.items():
+        reports[entity_id] = state(entity_id, value, unit="")
+    assert coordinator._ev_battery_wait(now, 40.0, True, 6000).active
+    assert not coordinator._ev_battery_wait(now, 70.0, True).active
+    # A one-point dip after release does not stop the cars again tonight.
+    later = now.replace(hour=22)
+    assert not coordinator._ev_battery_wait(later, 69.0, True).active
+    # Above target during the evening peak does not latch tomorrow's release.
+    peak = datetime.fromisoformat("2026-12-16T20:30:00-07:00")
+    control.last_verified = peak
+    assert not coordinator._ev_battery_wait(peak, 75.0, True).active
+    # The next weeknight starts fresh.
+    tomorrow = datetime.fromisoformat("2026-12-16T21:30:00-07:00")
+    control.last_verified = tomorrow
+    assert coordinator._ev_battery_wait(tomorrow, 40.0, True, 6000).active
+    # A changed target re-opens the night's decision.
+    reports["input_number.home_energy_ev_wait_soc_percent"] = state(
+        "input_number.home_energy_ev_wait_soc_percent", "70", unit=""
+    )
+    night = datetime.fromisoformat("2026-12-17T21:30:00-07:00")
+    control.last_verified = night
+    assert not coordinator._ev_battery_wait(night, 72.0, True, 0).active  # reached
+    assert not coordinator._ev_battery_wait(night, 69.0, True, 0).active  # latched
+    reports["input_number.home_energy_ev_wait_soc_percent"] = state(
+        "input_number.home_energy_ev_wait_soc_percent", "85", unit=""
+    )
+    assert coordinator._ev_battery_wait(night, 69.0, True, 6000).active
+    # The shared on-peak flag lagging the 21:00 boundary does not drop the wait.
+    reports["input_boolean.juicebox_srp_on_peak"] = state(
+        "input_boolean.juicebox_srp_on_peak", "on", unit=""
+    )
+    assert coordinator._ev_battery_wait(night, 69.0, True, 6000).active
+    reports["input_boolean.juicebox_srp_on_peak"] = state(
+        "input_boolean.juicebox_srp_on_peak", "off", unit=""
+    )
+    # Out-of-range target or an invalid shared schedule never holds the cars.
+    reports["input_number.home_energy_ev_wait_soc_percent"] = state(
+        "input_number.home_energy_ev_wait_soc_percent", "10", unit=""
+    )
+    assert not coordinator._ev_battery_wait(tomorrow, 40.0, True).active
+    reports["input_number.home_energy_ev_wait_soc_percent"] = state(
+        "input_number.home_energy_ev_wait_soc_percent", "70", unit=""
+    )
+    reports["input_boolean.juicebox_srp_schedule_valid"] = state(
+        "input_boolean.juicebox_srp_schedule_valid", "off", unit=""
+    )
+    assert not coordinator._ev_battery_wait(tomorrow, 40.0, True).active
+
+
+async def test_ev_wait_needs_a_verified_schedule_and_a_battery_that_charges(model):
+    coordinator, reports = model
+    await coordinator.hass.config.async_set_time_zone("America/Phoenix")
+    start = datetime.fromisoformat("2026-12-15T21:00:00-07:00")
+    for entity_id, value in {
+        "input_boolean.home_energy_ev_wait_for_battery": "on",
+        "input_number.home_energy_ev_wait_soc_percent": "70",
+        "input_datetime.home_energy_ev_wait_latest": "23:30:00",
+        "input_boolean.juicebox_srp_schedule_enabled": "on",
+        "input_boolean.juicebox_srp_schedule_valid": "on",
+        "input_boolean.juicebox_srp_on_peak": "off",
+    }.items():
+        reports[entity_id] = state(entity_id, value, unit="")
+    # No controller, a disabled one, or one not verified within 30 minutes.
+    assert not coordinator._ev_battery_wait(start, 40.0, True, 0).active
+    control = SimpleNamespace(enabled=False, status="Applied and verified", last_verified=start)
+    coordinator.energy_control = control
+    assert not coordinator._ev_battery_wait(start, 40.0, True, 0).active
+    control.enabled, control.last_verified = True, start - timedelta(minutes=31)
+    assert not coordinator._ev_battery_wait(start, 40.0, True, 0).active
+    control.status, control.last_verified = "Error; prior settings restored", start
+    assert not coordinator._ev_battery_wait(start, 40.0, True, 0).active
+    # A pre-write "Blocked" (e.g. the shared peak flag lagging 21:00) keeps a
+    # recent verification eligible; a stale one does not.
+    control.status = "Blocked"
+    assert coordinator._ev_battery_wait(start, 40.0, True, 6000).active
+    control.last_verified = start - timedelta(minutes=31)
+    assert not coordinator._ev_battery_wait(start, 40.0, True, 6000).active
+    control.status = "Applied and verified"
+    coordinator._ev_wait_since = coordinator._ev_wait_last_charge = None
+
+    def at_minute(minutes, battery_w):
+        moment = start + timedelta(minutes=minutes)
+        control.last_verified = moment
+        return coordinator._ev_battery_wait(moment, 40.0, True, battery_w)
+
+    # Charging keeps the hold; 15 minutes with no grid charging releases it.
+    assert at_minute(0, 5800).active
+    assert at_minute(14, 5800).active
+    assert at_minute(20, 5800).active
+    assert at_minute(25, 100).active
+    assert at_minute(34, None).active
+    released = at_minute(35, 0)
+    assert not released.active
+    assert released.reason == "Released: the home battery is not grid-charging"
+    # The release holds for the rest of the night, then resets for tomorrow.
+    later = at_minute(60, 6000)
+    assert not later.active and later.reason.startswith("Released:")
+    tomorrow = datetime.fromisoformat("2026-12-16T21:05:00-07:00")
+    control.last_verified = tomorrow
+    assert coordinator._ev_battery_wait(tomorrow, 40.0, True, 6000).active
+
+    # Charge now starves the refill but must not use up the grace period.
+    def on_night(minutes, battery_w):
+        moment = tomorrow + timedelta(minutes=minutes)
+        control.last_verified = moment
+        return coordinator._ev_battery_wait(moment, 40.0, True, battery_w)
+
+    reports["timer.openevse_charge_override"] = state(
+        "timer.openevse_charge_override", "active", unit=""
+    )
+    assert on_night(10, 0).active
+    assert on_night(40, 0).active  # 30 minutes of no refill under Charge now
+    reports["timer.openevse_charge_override"] = state(
+        "timer.openevse_charge_override", "idle", unit=""
+    )
+    assert on_night(41, 0).active  # timer restarted from the override's last minute
+    assert on_night(54, 0).active
+    assert not on_night(55, 0).active
+

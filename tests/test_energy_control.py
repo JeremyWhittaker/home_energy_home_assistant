@@ -929,3 +929,90 @@ async def test_restore_journal_save_failure_before_first_write_does_not_latch(ha
     assert "rollback_pending" not in control.transaction
     assert not any(x[0] == "write" for x in backend.events[before:])
     assert store.data["transaction"]["state"] == "verified"
+
+
+async def test_winter_grid_charge_helper_sets_rate_and_reapplies_on_change(hass):
+    control, backend, _, clock = await manager(hass, "2026-12-15T10:00:00-07:00")
+    fresh_helper(hass, clock, "2026-12-15T10:00:00-07:00")
+    await control.async_apply()
+    assert backend.parameters["HOLD_AC_CHARGE_POWER_CMD"] == 2  # screenshot fallback
+    hass.states.async_set("input_number.home_energy_winter_grid_charge_kw", "6.0")
+    fresh_helper(hass, clock, "2026-12-15T10:01:00-07:00")
+    result = await control.async_apply()  # inside the 15-minute cache: still applies
+    assert result["status"] == "Applied and verified"
+    assert backend.parameters["HOLD_AC_CHARGE_POWER_CMD"] == 6
+    assert result["applied_winter_grid_charge_kw"] == 6
+    events = len(backend.events)
+    fresh_helper(hass, clock, "2026-12-15T10:02:00-07:00")
+    await control.async_apply()
+    assert len(backend.events) == events  # unchanged rate stays cached
+
+
+@pytest.mark.parametrize("value", ["unavailable", "nan", "0.5", "1", "11", "abc"])
+async def test_invalid_winter_grid_charge_helper_keeps_screenshot_rate(hass, value):
+    control, backend, _, clock = await manager(hass, "2026-12-15T10:00:00-07:00")
+    hass.states.async_set("input_number.home_energy_winter_grid_charge_kw", value)
+    fresh_helper(hass, clock, "2026-12-15T10:00:00-07:00")
+    assert control.winter_grid_charge_kw() is None
+    await control.async_apply()
+    assert backend.parameters["HOLD_AC_CHARGE_POWER_CMD"] == 2
+
+
+async def test_winter_grid_charge_helper_rounds_to_whole_kilowatts(hass):
+    control, _, _, _ = await manager(hass, "2026-12-15T10:00:00-07:00")
+    hass.states.async_set("input_number.home_energy_winter_grid_charge_kw", "6.4")
+    assert control.winter_grid_charge_kw() == 6
+
+
+async def test_rate_change_save_failure_keeps_the_last_real_undo_journal(hass):
+    control, backend, store, clock = await manager(hass, "2026-12-15T10:00:00-07:00")
+    fresh_helper(hass, clock, "2026-12-15T10:00:00-07:00")
+    await control.async_apply()
+    journal = deepcopy(control.transaction)
+    assert journal["state"] == "verified" and journal["undo"]
+    hass.states.async_set("input_number.home_energy_winter_grid_charge_kw", "6")
+    fresh_helper(hass, clock, "2026-12-15T10:01:00-07:00")
+    store.fail = True
+    result = await control.async_apply()
+    assert result["status"] == "Blocked"
+    assert backend.parameters["HOLD_AC_CHARGE_POWER_CMD"] == 2
+    assert control.transaction == journal
+
+
+async def test_rollback_clears_the_reported_applied_rate(hass):
+    control, backend, _, clock = await manager(hass, "2026-12-15T10:00:00-07:00")
+    hass.states.async_set("input_number.home_energy_winter_grid_charge_kw", "6")
+    fresh_helper(hass, clock, "2026-12-15T10:00:00-07:00")
+    assert (await control.async_apply())["applied_winter_grid_charge_kw"] == 6
+    result = await control.async_rollback()
+    assert backend.parameters["HOLD_AC_CHARGE_POWER_CMD"] != 6
+    assert result["applied_winter_grid_charge_kw"] is None
+
+
+async def test_briefly_unavailable_rate_helper_never_writes_the_inverter(hass):
+    control, backend, _, clock = await manager(hass, "2026-12-15T10:00:00-07:00")
+    hass.states.async_set("input_number.home_energy_winter_grid_charge_kw", "8")
+    fresh_helper(hass, clock, "2026-12-15T10:00:00-07:00")
+    await control.async_apply()
+    assert backend.parameters["HOLD_AC_CHARGE_POWER_CMD"] == 8
+    writes = sum(1 for x in backend.events if x[0] == "write")
+    hass.states.async_set("input_number.home_energy_winter_grid_charge_kw", "unavailable")
+    for minute in (1, 16, 32):  # inside the cache and after fresh verifications
+        fresh_helper(hass, clock, f"2026-12-15T10:{minute:02d}:00-07:00")
+        result = await control.async_apply()
+        assert result["status"] == "Applied and verified"
+    assert backend.parameters["HOLD_AC_CHARGE_POWER_CMD"] == 8
+    assert sum(1 for x in backend.events if x[0] == "write") == writes
+    hass.states.async_remove("input_number.home_energy_winter_grid_charge_kw")
+    fresh_helper(hass, clock, "2026-12-15T10:48:00-07:00")
+    await control.async_apply()
+    assert backend.parameters["HOLD_AC_CHARGE_POWER_CMD"] == 8
+
+
+async def test_unreadable_rate_helper_with_out_of_range_inverter_uses_two_kw(hass):
+    control, backend, _, clock = await manager(hass, "2026-12-15T10:00:00-07:00")
+    backend.parameters["HOLD_AC_CHARGE_POWER_CMD"] = 12
+    fresh_helper(hass, clock, "2026-12-15T10:00:00-07:00")
+    await control.async_apply()
+    assert backend.parameters["HOLD_AC_CHARGE_POWER_CMD"] == 2
+

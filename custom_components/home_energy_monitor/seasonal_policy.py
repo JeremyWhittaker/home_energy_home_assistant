@@ -10,6 +10,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass, replace
 from datetime import date, datetime, time, timedelta
+from math import isfinite
 from typing import Literal
 from zoneinfo import ZoneInfo
 
@@ -317,6 +318,7 @@ def desired_daily_profile(
     *,
     summer_daily_profile: InverterProfile | None = None,
     off_peak_power_kw: float = 4,
+    winter_ac_power_kw: float = 2,
 ) -> InverterProfile | None:
     """Propose a daily profile, preserving a supplied summer live baseline.
 
@@ -325,6 +327,8 @@ def desired_daily_profile(
     live backup instead of inventing a global equivalent of weekly settings.
     Non-peak days use the approved two-window 4 kW preservation recipe.
     Firmware behavior at the midnight endpoint still needs field verification.
+    ``winter_ac_power_kw`` is the one global AC-charge rate for both winter
+    weekday windows; 2 kW is the uploaded screenshot value.
     """
     tariff = evaluate_tariff(now)
     if not tariff.valid or tariff.season is None or tariff.day_kind is None:
@@ -358,8 +362,8 @@ def desired_daily_profile(
         season="winter",
         day_kind="weekday",
         ac_windows=(
-            ChargeWindow(TimeWindow("21:00", "05:00"), 2, 101),
-            ChargeWindow(TimeWindow("15:00", "17:00"), 2, 101),
+            ChargeWindow(TimeWindow("21:00", "05:00"), winter_ac_power_kw, 101),
+            ChargeWindow(TimeWindow("15:00", "17:00"), winter_ac_power_kw, 101),
         ),
         pv_windows=(TimeWindow("09:00", "15:00"),),
         peak_windows=(
@@ -445,6 +449,7 @@ def build_profile_plan(
     summer_daily_profile: InverterProfile | None = None,
     summer_baseline_verified: bool = False,
     off_peak_power_kw: float = 4,
+    winter_ac_power_kw: float = 2,
 ) -> ProfilePlan:
     """Admit a proposed global plan only after shared/authority evidence.
 
@@ -469,6 +474,7 @@ def build_profile_plan(
         now,
         summer_daily_profile=summer_daily_profile,
         off_peak_power_kw=off_peak_power_kw,
+        winter_ac_power_kw=winter_ac_power_kw,
     )
     if profile is None:
         reasons.append("A complete daily profile or verified summer baseline is required")
@@ -489,4 +495,140 @@ def build_profile_plan(
         native_weekly_enabled=native_weekly_enabled,
         weekly_ac_reference=weekly_ac_reference(now),
         reasons=tuple(reasons),
+    )
+
+
+def next_peak_start(now: datetime) -> datetime | None:
+    """Return the start of the next E-15 peak window after ``now`` (Phoenix)."""
+    if now.tzinfo is None or now.utcoffset() is None:
+        return None
+    local_now = now.astimezone(PHOENIX)
+    for offset in range(15):
+        day = local_now.date() + timedelta(days=offset)
+        for window in _windows(day):
+            minute = _minute(window.start)
+            candidate = datetime.combine(day, time(minute // 60, minute % 60), PHOENIX)
+            if candidate > local_now:
+                return candidate
+    return None
+
+
+# From 20:00 before a 05:00 peak: the wait is already on during the evening
+# peak's last hour, so the car does not start for a minute when peak ends at
+# 21:00 (the overnight AC window's start) before the wait catches up.
+EV_WAIT_MAX_LEAD = timedelta(hours=9)
+
+
+@dataclass(frozen=True, slots=True)
+class EvBatteryWait:
+    """Whether car chargers should pause so the home battery can refill.
+
+    ``active`` is a soft request for the charger policies: Charge now still
+    overrides it, and any missing evidence leaves it off so a Home Energy
+    fault can never stop a car from charging.
+    """
+
+    active: bool
+    reason: str
+    next_peak_start: datetime | None = None
+    deadline: datetime | None = None
+    target_soc: float | None = None
+    soc: float | None = None
+    target_reached: bool = False
+    refill_expected: bool = False
+
+
+def ev_battery_wait(
+    now: datetime,
+    *,
+    enabled: bool | None,
+    soc: float | None,
+    soc_fresh: bool,
+    target_soc: float | None,
+    latest: time | None,
+    tariff_valid: bool,
+    schedule_verified: bool = False,
+    released_for: datetime | None = None,
+    released_reason: str | None = None,
+) -> EvBatteryWait:
+    """Decide the overnight "cars wait for the home battery" request.
+
+    Applies when the next peak is a morning window (winter weekdays) at most
+    9 hours away (from 20:00 before a 05:00 peak), before the latest wait time
+    preceding that peak, while a fresh battery level is below the target.
+    During the evening peak the tariff already stops the cars; the request is
+    on there only so it is in place at 21:00. ``target_reached`` (off peak
+    only, since the battery still discharges on peak) tells the caller to latch
+    ``released_for`` to that morning, so a one-point dip cannot stop the car
+    again. ``schedule_verified`` must confirm the automatic EG4 schedule is on
+    and recently verified: holding a car is pointless without the refill.
+    ``refill_expected`` marks an active off-peak wait, when the battery should
+    be grid-charging.
+    """
+    if enabled is not True:
+        return EvBatteryWait(False, "Turned off")
+    if now.tzinfo is None or now.utcoffset() is None:
+        return EvBatteryWait(False, "No timezone-aware clock")
+    if not tariff_valid:
+        return EvBatteryWait(False, "SRP schedule not validated; cars are not held")
+    if not schedule_verified:
+        return EvBatteryWait(
+            False, "Automatic EG4 schedule is off or unverified; cars are not held"
+        )
+    local_now = now.astimezone(PHOENIX)
+    minute = local_now.hour * 60 + local_now.minute
+    on_peak = any(window.contains_minute(minute) for window in _windows(local_now.date()))
+    start = next_peak_start(local_now)
+    if start is None or start.hour >= 12:
+        return EvBatteryWait(False, "No morning peak next", start)
+    if start - local_now > EV_WAIT_MAX_LEAD:
+        return EvBatteryWait(False, "Outside the overnight refill window", start)
+    if latest is None:
+        return EvBatteryWait(False, "Latest wait time is not set", start)
+    deadline = datetime.combine(start.date(), latest, PHOENIX)
+    if deadline >= start:
+        deadline -= timedelta(days=1)
+    if local_now >= deadline:
+        return EvBatteryWait(False, "Past the latest wait time", start, deadline)
+    if (
+        target_soc is None
+        or not isfinite(target_soc)
+        or not 0 < target_soc <= 100
+    ):
+        return EvBatteryWait(False, "Target battery level is not set", start, deadline)
+    if not soc_fresh or soc is None or not isfinite(soc) or not 0 <= soc <= 100:
+        return EvBatteryWait(
+            False, "Battery level unknown; cars are not held", start, deadline, target_soc
+        )
+    if released_for == start:
+        return EvBatteryWait(
+            False,
+            released_reason or "Battery reached its target for this morning",
+            start,
+            deadline,
+            target_soc,
+            soc,
+        )
+    if soc >= target_soc:
+        return EvBatteryWait(
+            False,
+            (
+                "Battery is above its target"
+                if on_peak
+                else "Battery reached its target for this morning"
+            ),
+            start,
+            deadline,
+            target_soc,
+            soc,
+            target_reached=not on_peak,
+        )
+    return EvBatteryWait(
+        True,
+        f"Home battery {soc:.0f}% is refilling to {target_soc:.0f}% before the morning peak",
+        start,
+        deadline,
+        target_soc,
+        soc,
+        refill_expected=not on_peak,
     )

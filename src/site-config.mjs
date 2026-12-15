@@ -60,6 +60,60 @@ export const helperSpecifications = Object.freeze([
     },
   },
   {
+    // Winter weekday grid-charge rate for both EG4 AC windows (21:00-05:00 and
+    // 15:00-17:00). The controller rounds to whole kW; missing/invalid = 2 kW,
+    // which is also the minimum (HA starts a new helper at its minimum).
+    domain: "input_number",
+    id: "home_energy_winter_grid_charge_kw",
+    defaultState: 8,
+    config: {
+      name: "Home Energy Winter Grid Charge kW",
+      icon: "mdi:battery-charging-high",
+      min: 2,
+      max: 10,
+      step: 1,
+      mode: "slider",
+      unit_of_measurement: "kW",
+    },
+  },
+  {
+    // Cars wait overnight (Charge now overrides) until the home battery reaches
+    // the target before a morning peak: the EG4 stops grid-charging once the
+    // whole house draws about 11.6 kW, which a 40 A car charge alone nearly is.
+    domain: "input_boolean",
+    id: "home_energy_ev_wait_for_battery",
+    defaultState: true,
+    config: {
+      name: "Home Energy EV Wait For Battery",
+      icon: "mdi:car-clock",
+    },
+  },
+  {
+    domain: "input_number",
+    id: "home_energy_ev_wait_soc_percent",
+    defaultState: 70,
+    config: {
+      name: "Home Energy EV Wait SOC Percent",
+      icon: "mdi:battery-70",
+      min: 25,
+      max: 100,
+      step: 5,
+      mode: "slider",
+      unit_of_measurement: "%",
+    },
+  },
+  {
+    domain: "input_datetime",
+    id: "home_energy_ev_wait_latest",
+    defaultState: "23:30:00",
+    config: {
+      name: "Home Energy EV Wait Latest",
+      icon: "mdi:clock-alert-outline",
+      has_date: false,
+      has_time: true,
+    },
+  },
+  {
     domain: "input_text",
     id: "home_energy_reserve_alert_key",
     config: {

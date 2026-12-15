@@ -26,6 +26,31 @@ HELPER_BATTERY_RESERVE = "input_number.home_energy_battery_reserve_percent"
 HELPER_PEAK_IMPORT_THRESHOLD = "input_number.home_energy_peak_import_threshold_kw"
 HELPER_PLANNING_DISCHARGE = "input_number.home_energy_planning_discharge_kw"
 
+# Winter weekday grid-charge rate (kW) for both AC windows (21:00-05:00 and
+# 15:00-17:00), default 8 kW. An unreadable helper keeps the inverter's current
+# rate (2 kW, the uploaded screenshot recipe, if that is out of range); only an
+# explicit Home Assistant setting changes the inverter. The
+# minimum is also 2 kW, so a just-created helper (HA starts it at its minimum)
+# never asks for less than the screenshot recipe before its default is set.
+HELPER_WINTER_GRID_CHARGE = "input_number.home_energy_winter_grid_charge_kw"
+WINTER_GRID_CHARGE_MIN_KW = 2
+WINTER_GRID_CHARGE_MAX_KW = 10
+
+# "Cars wait for the home battery" overnight before a morning peak. The EG4
+# stops grid-charging the battery once the whole service draws about 11.6 kW
+# (its 12 kW AC-input rating), so a 40 A car charger starves the refill.
+HELPER_EV_WAIT_ENABLED = "input_boolean.home_energy_ev_wait_for_battery"
+HELPER_EV_WAIT_SOC = "input_number.home_energy_ev_wait_soc_percent"
+HELPER_EV_WAIT_LATEST = "input_datetime.home_energy_ev_wait_latest"
+EV_WAIT_SOC_MIN = 25
+EV_WAIT_SOC_MAX = 100
+# Cars are only held while the automatic EG4 schedule is on and was verified
+# this recently, and they are released for the morning if the battery shows no
+# grid charging (at least EV_WAIT_MIN_CHARGE_W) for EV_WAIT_GRACE while held.
+EV_WAIT_SCHEDULE_MAX_AGE = timedelta(minutes=30)
+EV_WAIT_GRACE = timedelta(minutes=15)
+EV_WAIT_MIN_CHARGE_W = 500
+
 PEAK_ON = "input_boolean.juicebox_srp_on_peak"
 PEAK_SCHEDULE_VALID = "input_boolean.juicebox_srp_schedule_valid"
 PEAK_HOLIDAY = "input_boolean.juicebox_srp_holiday"

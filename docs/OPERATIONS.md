@@ -136,7 +136,23 @@ the inverter. Then enable the switch and verify
 `sensor.home_energy_inverter_schedule_status`, `sensor.home_energy_srp_period`,
 actual readback, and grid/battery power.
 
-Winter daily targets use the preserved screenshot recipe. Ordinary summer
+Winter daily targets use the preserved screenshot recipe, except that the
+AC-charge power for both weekday windows comes from
+`input_number.home_energy_winter_grid_charge_kw` (whole kW, 2–10, default 8).
+A missing or unavailable helper never causes a write: the controller keeps the
+inverter's current rate, or the screenshot's 2 kW if that is outside 2–10. The
+status sensor's
+`winter_grid_charge_kw` and `applied_winter_grid_charge_kw` attributes show
+the requested and last verified rate; a changed rate bypasses the 15-minute
+shortcut and is written and read back on the next tick. Create or update the
+helpers (`node deploy.mjs`, or the same `applyHelpers` specifications) before
+installing a component that reads them: Home Assistant starts a new
+input_number at its minimum (2 kW) until the deployer sets its default, and an
+already-running controller could write that for a minute. Known limitation,
+unchanged by this feature: if the journal save before the first device write
+fails after the transaction header saved, the bounded restore replaces the
+previous undo record with a no-op one; nothing is written to the inverter.
+Ordinary summer
 weekdays and weekends restore the unchanged native weekly summer table;
 holidays use explicit off-peak behavior. Native weekly data is backed up via
 selector read 200/40 and weekly reads 500/112 and 612/112. Preserve the literal 101
@@ -157,7 +173,7 @@ Turning control off alone leaves the applied schedule active; it is not rollback
 
 Before a component update, preserve an exact private copy of the affected files,
 check HA configuration, restart through the supported Core service, and require
-Core to return RUNNING and the same config entry to return loaded with backend version 0.2.3
+Core to return RUNNING and the same config entry to return loaded with backend version 0.2.4
 and its expected switch and sensors. SRP demand-audit support uses SRP 1.2.4. Compare file hashes
 as well as fresh states before claiming deployment, then follow the owner/recomposition process
 above for dashboard changes.

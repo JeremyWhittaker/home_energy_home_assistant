@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import logging
 from collections import deque
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import UTC, datetime, time, timedelta
 from functools import partial
 from math import isfinite
@@ -37,8 +37,16 @@ from .const import (
     DOMAIN,
     EG4_STALE_AFTER,
     ENPHASE_STALE_AFTER,
+    EV_WAIT_GRACE,
+    EV_WAIT_MIN_CHARGE_W,
+    EV_WAIT_SCHEDULE_MAX_AGE,
+    EV_WAIT_SOC_MAX,
+    EV_WAIT_SOC_MIN,
     HELPER_BATTERY_CAPACITY,
     HELPER_BATTERY_RESERVE,
+    HELPER_EV_WAIT_ENABLED,
+    HELPER_EV_WAIT_LATEST,
+    HELPER_EV_WAIT_SOC,
     HELPER_PEAK_IMPORT_THRESHOLD,
     HELPER_PLANNING_DISCHARGE,
     PEAK_ON,
@@ -65,6 +73,7 @@ from .models import (
     calculate_live,
     calculate_reconciliation,
 )
+from .seasonal_policy import EvBatteryWait, ev_battery_wait
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -112,6 +121,7 @@ class HomeEnergySnapshot:
     tigo_alignment_reason: str = "Not sampled"
     reconciliation_refreshed_at: datetime | None = None
     reconciliation_error: str | None = None
+    ev_battery_wait: EvBatteryWait | None = None
 
 
 def _percentile_80(values: list[float]) -> float | None:
@@ -235,6 +245,13 @@ class HomeEnergyCoordinator(DataUpdateCoordinator[HomeEnergySnapshot]):
         self._tigo_ratio_percent: float | None = None
         self._tigo_sample_at: datetime | None = None
         self._tigo_aligned_sample_at: datetime | None = None
+        # Morning peak start for which the home battery already reached its
+        # overnight target; cars are not held again before that peak.
+        self._ev_wait_released_for: datetime | None = None
+        self._ev_wait_release_reason: str | None = None
+        self._ev_wait_released_target: float | None = None
+        self._ev_wait_since: datetime | None = None
+        self._ev_wait_last_charge: datetime | None = None
         self._tigo_alignment_skew_seconds: float | None = None
         self._tigo_alignment_reason = "Not sampled"
 
@@ -250,6 +267,97 @@ class HomeEnergyCoordinator(DataUpdateCoordinator[HomeEnergySnapshot]):
             return float(value)
         except (TypeError, ValueError):
             return default
+
+    def _ev_schedule_verified(self, now: datetime) -> bool:
+        """The automatic EG4 schedule is on and its settings were read back recently.
+
+        "Blocked" is accepted because it means no write was attempted (for
+        example the shared on-peak flag lagging the 21:00 boundary) and the
+        last verified settings are still in the inverter; a failed write clears
+        ``last_verified``. Either way the verification must be under 30 minutes old.
+        """
+        control = getattr(self, "energy_control", None)
+        verified = getattr(control, "last_verified", None)
+        return bool(
+            control is not None
+            and getattr(control, "enabled", False) is True
+            and getattr(control, "recovery_required", False) is not True
+            and getattr(control, "status", None) in ("Applied and verified", "Blocked")
+            and isinstance(verified, datetime)
+            and timedelta(0) <= now - verified <= EV_WAIT_SCHEDULE_MAX_AGE
+        )
+
+    def _ev_battery_wait(
+        self,
+        now: datetime,
+        soc: float | None,
+        soc_fresh: bool,
+        battery_w: float | None = None,
+    ) -> EvBatteryWait:
+        """Overnight request for car chargers to let the home battery refill.
+
+        ``battery_w`` is the raw EG4 battery power (positive = charging).
+        """
+        target = _to_number(self._state(HELPER_EV_WAIT_SOC))
+        if target is not None and not EV_WAIT_SOC_MIN <= target <= EV_WAIT_SOC_MAX:
+            target = None
+        # The wait keeps its own E-15 calendar. It deliberately does not require
+        # the shared on-peak flag to agree: that flag flips up to a minute after
+        # 21:00, and a disagreement would drop the wait just as peak ends and
+        # let the car start for a minute. The chargers keep their own gate.
+        tariff_valid = (
+            _bool_state(self._state("input_boolean.juicebox_srp_schedule_enabled")) is True
+            and _bool_state(self._state(PEAK_SCHEDULE_VALID)) is True
+            and self.hass.config.time_zone == "America/Phoenix"
+        )
+        if (
+            self._ev_wait_released_for is not None
+            and target is not None
+            and target != self._ev_wait_released_target
+        ):
+            # A changed target re-opens tonight's decision.
+            self._ev_wait_released_for = self._ev_wait_release_reason = None
+        decision = ev_battery_wait(
+            now,
+            enabled=_bool_state(self._state(HELPER_EV_WAIT_ENABLED)),
+            soc=soc,
+            soc_fresh=soc_fresh,
+            target_soc=target,
+            latest=_parse_time(self._state(HELPER_EV_WAIT_LATEST)),
+            tariff_valid=tariff_valid,
+            schedule_verified=self._ev_schedule_verified(now),
+            released_for=self._ev_wait_released_for,
+            released_reason=self._ev_wait_release_reason,
+        )
+        if decision.target_reached:
+            self._ev_wait_released_for = decision.next_peak_start
+            self._ev_wait_release_reason = None
+            self._ev_wait_released_target = target
+        if not decision.refill_expected:
+            self._ev_wait_since = self._ev_wait_last_charge = None
+            return decision
+        # Holding a car is only worth it while the battery actually refills.
+        # Charge now keeps a car charging through the wait and starves the
+        # refill, so the no-charging timer restarts until it ends.
+        if self._ev_wait_since is None or any(
+            _is_valid_state(timer) and timer is not None and timer.state == "active"
+            for timer in (
+                self._state("timer.openevse_charge_override"),
+                self._state("timer.juicebox_charge_override"),
+            )
+        ):
+            self._ev_wait_since, self._ev_wait_last_charge = now, None
+        if battery_w is not None and battery_w >= EV_WAIT_MIN_CHARGE_W:
+            self._ev_wait_last_charge = now
+        last = self._ev_wait_last_charge or self._ev_wait_since
+        if now - last >= EV_WAIT_GRACE:
+            reason = "Released: the home battery is not grid-charging"
+            self._ev_wait_released_for = decision.next_peak_start
+            self._ev_wait_release_reason = reason
+            self._ev_wait_released_target = target
+            self._ev_wait_since = self._ev_wait_last_charge = None
+            return replace(decision, active=False, refill_expected=False, reason=reason)
+        return decision
 
     def _options(self) -> LiveOptions:
         return LiveOptions(
@@ -666,6 +774,14 @@ class HomeEnergyCoordinator(DataUpdateCoordinator[HomeEnergySnapshot]):
 
             peak_remaining = self._peak_minutes_remaining(now)
             options = self._options()
+            # Stricter than the model: both runtime health flags must be known
+            # good before a battery level can hold a car.
+            ev_wait = self._ev_battery_wait(
+                now,
+                soc_percent,
+                bool(battery_source_fresh and runtime is True and connection_lost is False),
+                raw_battery_w if battery_source_fresh else None,
+            )
             calculation = calculate_live(
                 LiveInputs(
                     eg4_pv_w=_power_w(self._state(self.sources.eg4_pv_power)),
@@ -845,6 +961,7 @@ class HomeEnergyCoordinator(DataUpdateCoordinator[HomeEnergySnapshot]):
                 tigo_alignment_reason=self._tigo_alignment_reason,
                 reconciliation_refreshed_at=self._reconciliation_refreshed_at,
                 reconciliation_error=self._reconciliation_error,
+                ev_battery_wait=ev_wait,
             )
         except Exception as err:
             raise UpdateFailed(f"Could not calculate whole-home energy: {err}") from err

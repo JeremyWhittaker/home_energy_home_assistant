@@ -25,4 +25,4 @@ async def test_sensor_and_binary_sensor_platforms_import_and_add_entities() -> N
     )
 
     assert len(sensors) == len(sensor.SENSORS) == 29
-    assert len(binary_sensors) == len(binary_sensor.BINARY_SENSORS) == 9
+    assert len(binary_sensors) == len(binary_sensor.BINARY_SENSORS) == 10

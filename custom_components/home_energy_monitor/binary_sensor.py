@@ -30,6 +30,24 @@ class HomeEnergyBinaryDescription(BinarySensorEntityDescription):
     attrs_fn: Callable[[HomeEnergySnapshot], dict[str, Any]] | None = None
 
 
+def _ev_wait_attrs(snapshot: HomeEnergySnapshot) -> dict[str, Any]:
+    wait = snapshot.ev_battery_wait
+    if wait is None:
+        return {"reason": "Not calculated"}
+    return {
+        "reason": wait.reason,
+        "battery_percent": wait.soc,
+        "target_percent": wait.target_soc,
+        "next_peak_start": wait.next_peak_start.isoformat() if wait.next_peak_start else None,
+        "wait_until": wait.deadline.isoformat() if wait.deadline else None,
+        "meaning": (
+            "Car chargers pause (Charge now overrides) so the EG4 can grid-charge "
+            "the home battery before the morning peak; the EG4 stops grid-charging "
+            "once the whole house draws about 11.6 kW"
+        ),
+    }
+
+
 BINARY_SENSORS: tuple[HomeEnergyBinaryDescription, ...] = (
     HomeEnergyBinaryDescription(
         key="measurement_model_valid",
@@ -115,6 +133,14 @@ BINARY_SENSORS: tuple[HomeEnergyBinaryDescription, ...] = (
             "threshold_kw": s.options.peak_import_threshold_kw,
             "meaning": "live import can increase billed demand; SRP demand is delayed",
         },
+    ),
+    HomeEnergyBinaryDescription(
+        key="ev_wait_for_home_battery",
+        name="EV wait for home battery",
+        icon="mdi:car-clock",
+        value_fn=lambda s: bool(s.ev_battery_wait and s.ev_battery_wait.active),
+        classification="Policy",
+        attrs_fn=_ev_wait_attrs,
     ),
     HomeEnergyBinaryDescription(
         key="grid_reconciliation_matches",

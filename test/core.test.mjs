@@ -453,7 +453,7 @@ test("helper deployment is idempotent", async () => {
   assert.equal(helperSpecifications.some((helper) => "initial" in helper.config), false);
   const socket = new HelperSocket();
   const first = await applyHelpers(socket, helperSpecifications);
-  assert.equal(first.changes.length, 38);
+  assert.equal(first.changes.length, 42);
   const second = await applyHelpers(socket, helperSpecifications);
   assert.equal(second.changes.length, 0);
   const masterCreate = socket.calls.find((call) => call.type === "input_boolean/create"

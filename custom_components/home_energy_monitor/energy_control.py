@@ -27,7 +27,14 @@ from homeassistant.helpers.event import async_track_time_interval
 from homeassistant.helpers.storage import Store
 from homeassistant.util import dt as dt_util
 
-from .const import DOMAIN, PEAK_ON, PEAK_SCHEDULE_VALID
+from .const import (
+    DOMAIN,
+    HELPER_WINTER_GRID_CHARGE,
+    PEAK_ON,
+    PEAK_SCHEDULE_VALID,
+    WINTER_GRID_CHARGE_MAX_KW,
+    WINTER_GRID_CHARGE_MIN_KW,
+)
 from .seasonal_policy import (
     PHOENIX,
     ChargeWindow,
@@ -40,6 +47,23 @@ from .seasonal_policy import (
 
 WEEKLY = "FUNC_ENERTEK_WORKING_MODE"
 VERIFY_INTERVAL = timedelta(minutes=15)
+# The uploaded winter screenshots used 2 kW. An unreadable helper (missing, or
+# briefly unavailable during a reload/startup) never changes the inverter by
+# itself: the controller keeps the inverter's current rate, or 2 kW if that is
+# outside the helper's range.
+SCREENSHOT_WINTER_AC_KW = 2.0
+
+
+def _held_winter_rate(parameters: dict[str, Any]) -> float:
+    value = parameters.get("HOLD_AC_CHARGE_POWER_CMD")
+    if (
+        isinstance(value, (int, float))
+        and not isinstance(value, bool)
+        and isfinite(value)
+        and WINTER_GRID_CHARGE_MIN_KW <= value <= WINTER_GRID_CHARGE_MAX_KW
+    ):
+        return float(round(value))
+    return SCREENSHOT_WINTER_AC_KW
 ERROR_BACKOFF = timedelta(minutes=5)
 MAX_POST_WRITE_FAILURES = 3
 READ_ENDPOINT = "/WManage/web/maintain/remoteRead/read"
@@ -366,6 +390,7 @@ class EnergyControlManager:
         self.error: str | None = None
         self.last_verified: datetime | None = None
         self.last_profile: str | None = None
+        self.applied_winter_ac_kw: float | None = None
         self.backoff_until: datetime | None = None
         self.recovery_required = False
         self.clock_skew_seconds: dict[str, float] = {}
@@ -509,6 +534,21 @@ class EnergyControlManager:
                 if not 0 <= frame_age <= 120:
                     raise ControlError("Runtime frame is older than two minutes")
 
+    def winter_grid_charge_kw(self) -> float | None:
+        """Whole-kW winter weekday AC rate from the HA helper; None if unreadable."""
+        state = self.hass.states.get(HELPER_WINTER_GRID_CHARGE)
+        try:
+            value = float(state.state) if state is not None else None
+        except (TypeError, ValueError):
+            value = None
+        if (
+            value is None
+            or not isfinite(value)
+            or not WINTER_GRID_CHARGE_MIN_KW <= value <= WINTER_GRID_CHARGE_MAX_KW
+        ):
+            return None
+        return float(round(value))
+
     async def _tick(self, _now: datetime) -> None:
         if not self._shutdown:
             await self.async_apply()
@@ -542,6 +582,8 @@ class EnergyControlManager:
             "status": self.status,
             "error": self.error,
             "profile": self.last_profile,
+            "winter_grid_charge_kw": self.winter_grid_charge_kw(),
+            "applied_winter_grid_charge_kw": self.applied_winter_ac_kw,
             "recovery_required": self.recovery_required,
             "last_verified": self.last_verified.isoformat() if self.last_verified else None,
             "verification_age_seconds": (self._now() - self.last_verified).total_seconds()
@@ -674,6 +716,7 @@ class EnergyControlManager:
                 await self._save()
             if self._write_attempts > writes_before or not self.error:
                 self.last_verified, self.last_profile = None, None
+                self.applied_winter_ac_kw = None
             self._publish()
             return self.state()
 
@@ -732,11 +775,17 @@ class EnergyControlManager:
             return self.state()
         ordinary_summer = tariff.season == "summer" and tariff.day_kind != "holiday"
         key = f"{tariff.season}-{'weekly' if ordinary_summer else tariff.day_kind}"
+        requested_kw = self.winter_grid_charge_kw()
         if (
             not dry_run
             and self.status == "Applied and verified"
             and self.error is None
             and key == self.last_profile
+            and (
+                key != "winter-weekday"
+                or requested_kw is None
+                or self.applied_winter_ac_kw == requested_kw
+            )
             and self.last_verified
             and now - self.last_verified < VERIFY_INTERVAL
         ):
@@ -752,6 +801,11 @@ class EnergyControlManager:
                 snapshot = await backend.snapshot(weekly=True)
             self._validate_clock(snapshot)
             _safe_baseline(snapshot["globals"])
+            winter_kw = (
+                requested_kw
+                if requested_kw is not None
+                else _held_winter_rate(snapshot["globals"])
+            )
             if self.baseline is None:
                 if not snapshot["globals"][WEEKLY] or not _weekly_complete(snapshot["weekly"]):
                     raise ControlError(
@@ -780,6 +834,7 @@ class EnergyControlManager:
                     weekly_backup_verified=_weekly_complete(self.baseline["weekly"]),
                     daily_plan_verified=True,
                     off_peak_power_kw=4,
+                    winter_ac_power_kw=winter_kw,
                 )
                 if not plan.can_apply or plan.desired_profile is None:
                     raise ControlError("; ".join(plan.reasons))
@@ -800,6 +855,7 @@ class EnergyControlManager:
                 # Keep the last real undo journal useful after routine rechecks.
                 self.post_write_failures, self.retry_exhausted = 0, False
                 self.last_verified, self.last_profile = self._now(), key
+                self.applied_winter_ac_kw = winter_kw if key == "winter-weekday" else None
                 self.status, self.error, self.backoff_until = (
                     "Applied and verified",
                     None,
@@ -808,13 +864,19 @@ class EnergyControlManager:
                 await self._save()
                 self._publish()
                 return self.state()
+            prior_transaction = self.transaction
             self.transaction = {
                 "state": "writing",
                 "snapshot": snapshot,
                 "undo": [],
                 "profile": key,
             }
-            await self._save()
+            try:
+                await self._save()
+            except ControlError:
+                # Nothing was written: keep the last real undo journal usable.
+                self.transaction = prior_transaction
+                raise
             for command in changes:
                 attempted = True
                 await self._journaled_write(
@@ -839,6 +901,7 @@ class EnergyControlManager:
             self.transaction["state"] = "verified"
             self.transaction.pop("pending", None)
             self.last_verified, self.last_profile = self._now(), key
+            self.applied_winter_ac_kw = winter_kw if key == "winter-weekday" else None
             self.status, self.error, self.backoff_until = "Applied and verified", None, None
             await self._save()
         except Exception as err:
@@ -860,6 +923,7 @@ class EnergyControlManager:
                         await self._save()
             if attempted:
                 self.last_verified, self.last_profile = None, None
+                self.applied_winter_ac_kw = None
             self.status = (
                 "Recovery required"
                 if rollback_failed
