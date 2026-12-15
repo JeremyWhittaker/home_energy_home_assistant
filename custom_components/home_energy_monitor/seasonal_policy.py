@@ -10,7 +10,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass, replace
 from datetime import date, datetime, time, timedelta
-from math import isfinite
+from math import floor, isfinite
 from typing import Literal
 from zoneinfo import ZoneInfo
 
@@ -513,19 +513,77 @@ def next_peak_start(now: datetime) -> datetime | None:
     return None
 
 
-# From 20:00 before a 05:00 peak: the wait is already on during the evening
-# peak's last hour, so the car does not start for a minute when peak ends at
-# 21:00 (the overnight AC window's start) before the wait catches up.
+# The wait is only considered in the night before a morning peak (from 20:00
+# before 05:00); the planned top-up start is normally hours later.
 EV_WAIT_MAX_LEAD = timedelta(hours=9)
+# Planning assumptions for the late-night top-up, deliberately cautious: a
+# late start costs a peak-demand charge, an early one only a short car pause
+# (the car resumes once the battery reaches the target). The inverter stops
+# grid-charging as the whole service nears about 11.5 kW of its 12 kW
+# AC-input rating; overnight house load without the car measured 1.9 kW
+# median, 3.2 kW p90 and 5.0 kW max (Nov-Dec 2026), so the battery can count
+# on about 8 kW with the car paused, and 95% of that reaches the cells. The
+# batteries took 7-9 kW even at 90-99% (up to 11.8 kW), slowing only for the
+# last percent, which EV_TOP_UP_TAPER covers when the target is 98% or more.
+EV_TOP_UP_MAX_KW = 8.0
+EV_TOP_UP_DERATE = 0.95
+EV_TOP_UP_TAPER = timedelta(minutes=15)
+# Weekend and holiday profiles grid-charge at 4 kW all day; before a weekday
+# morning peak the controller switches to the weekday rate after midnight,
+# within its 15-minute verification cycle.
+EV_TOP_UP_OFF_PEAK_PROFILE_KW = 4.0
+EV_TOP_UP_PROFILE_SWITCH = timedelta(minutes=15)
+# The winter weekday overnight AC charge window opens 8 hours before 05:00.
+EV_TOP_UP_WINDOW = timedelta(hours=8)
+
+
+def _top_up_kw(rate_kw: float) -> float:
+    return min(rate_kw, EV_TOP_UP_MAX_KW) * EV_TOP_UP_DERATE
+
+
+def ev_top_up_start(
+    peak_start: datetime,
+    soc: float,
+    target_soc: float,
+    capacity_kwh: float,
+    rate_kw: float,
+    margin_minutes: float,
+) -> datetime:
+    """Latest whole minute to pause the cars so the battery reaches the target by the peak.
+
+    The charge must finish ``margin_minutes`` (plus the last-percent allowance
+    for targets of 98% or more) before the peak. When the evening before is a
+    weekend or holiday, hours before midnight (plus the profile switch) are
+    credited at the 4 kW off-peak profile rate, whatever ``rate_kw`` is.
+    """
+    energy_kwh = max(target_soc - soc, 0.0) / 100 * capacity_kwh
+    finish_by = peak_start - timedelta(minutes=margin_minutes)
+    if target_soc >= 98:
+        finish_by -= EV_TOP_UP_TAPER
+    full_kw = _top_up_kw(rate_kw)
+    begin = finish_by - timedelta(hours=energy_kwh / full_kw)
+    switch = datetime.combine(peak_start.date(), time(0), PHOENIX) + EV_TOP_UP_PROFILE_SWITCH
+    if begin < switch and _day_info(peak_start.date() - timedelta(days=1))[:2] != (
+        "winter",
+        "weekday",
+    ):
+        after_kwh = max((finish_by - switch).total_seconds() / 3600, 0.0) * full_kw
+        before_kw = _top_up_kw(EV_TOP_UP_OFF_PEAK_PROFILE_KW)
+        remaining_kwh = max(energy_kwh - after_kwh, 0.0)
+        begin = min(finish_by, switch) - timedelta(hours=remaining_kwh / before_kw)
+    # Whole minutes, rounded down: earlier is the safe direction.
+    return begin.replace(second=0, microsecond=0)
 
 
 @dataclass(frozen=True, slots=True)
 class EvBatteryWait:
-    """Whether car chargers should pause so the home battery can refill.
+    """Whether car chargers should pause so the home battery can top up.
 
     ``active`` is a soft request for the charger policies: Charge now still
     overrides it, and any missing evidence leaves it off so a Home Energy
-    fault can never stop a car from charging.
+    fault can never stop a car from charging. ``deadline`` is the peak start
+    (the latest the request can matter); ``top_up_start`` is when the cars
+    pause so the battery reaches the target by then.
     """
 
     active: bool
@@ -536,6 +594,8 @@ class EvBatteryWait:
     soc: float | None = None
     target_reached: bool = False
     refill_expected: bool = False
+    top_up_start: datetime | None = None
+    top_up_minutes: float | None = None
 
 
 def ev_battery_wait(
@@ -545,25 +605,27 @@ def ev_battery_wait(
     soc: float | None,
     soc_fresh: bool,
     target_soc: float | None,
-    latest: time | None,
+    capacity_kwh: float | None,
+    rate_kw: float | None,
+    margin_minutes: float | None,
     tariff_valid: bool,
     schedule_verified: bool = False,
     released_for: datetime | None = None,
     released_reason: str | None = None,
+    started_for: datetime | None = None,
 ) -> EvBatteryWait:
-    """Decide the overnight "cars wait for the home battery" request.
+    """Decide the overnight "car charges first, battery tops up last" request.
 
-    Applies when the next peak is a morning window (winter weekdays) at most
-    9 hours away (from 20:00 before a 05:00 peak), before the latest wait time
-    preceding that peak, while a fresh battery level is below the target.
-    During the evening peak the tariff already stops the cars; the request is
-    on there only so it is in place at 21:00. ``target_reached`` (off peak
-    only, since the battery still discharges on peak) tells the caller to latch
-    ``released_for`` to that morning, so a one-point dip cannot stop the car
-    again. ``schedule_verified`` must confirm the automatic EG4 schedule is on
-    and recently verified: holding a car is pointless without the refill.
-    ``refill_expected`` marks an active off-peak wait, when the battery should
-    be grid-charging.
+    Applies in the 9 hours before a morning peak (winter weekdays). The car
+    may charge first; the request turns on at :func:`ev_top_up_start` for the
+    current battery level, so the battery reaches the target before the peak. Once on
+    for a given morning (``started_for``) it stays on until the target is
+    reached, even if the recomputed start moves later. ``target_reached`` (off
+    peak only) tells the caller to latch ``released_for`` to that morning, so
+    a one-point dip cannot stop the car again. ``schedule_verified`` must
+    confirm the automatic EG4 schedule is on and recently verified: holding a
+    car is pointless without the refill. ``refill_expected`` marks an active
+    off-peak request, when the battery should be grid-charging.
     """
     if enabled is not True:
         return EvBatteryWait(False, "Turned off")
@@ -583,29 +645,31 @@ def ev_battery_wait(
         return EvBatteryWait(False, "No morning peak next", start)
     if start - local_now > EV_WAIT_MAX_LEAD:
         return EvBatteryWait(False, "Outside the overnight refill window", start)
-    if latest is None:
-        return EvBatteryWait(False, "Latest wait time is not set", start)
-    deadline = datetime.combine(start.date(), latest, PHOENIX)
-    if deadline >= start:
-        deadline -= timedelta(days=1)
-    if local_now >= deadline:
-        return EvBatteryWait(False, "Past the latest wait time", start, deadline)
     if (
         target_soc is None
         or not isfinite(target_soc)
         or not 0 < target_soc <= 100
     ):
-        return EvBatteryWait(False, "Target battery level is not set", start, deadline)
+        return EvBatteryWait(False, "Target battery level is not set", start, start)
+    if not all(
+        value is not None and isfinite(value) and low <= value <= high
+        for value, low, high in (
+            (capacity_kwh, 1, 100),
+            (rate_kw, 1, 12),
+            (margin_minutes, 0, 240),
+        )
+    ):
+        return EvBatteryWait(False, "Top-up settings are not valid", start, start, target_soc)
     if not soc_fresh or soc is None or not isfinite(soc) or not 0 <= soc <= 100:
         return EvBatteryWait(
-            False, "Battery level unknown; cars are not held", start, deadline, target_soc
+            False, "Battery level unknown; cars are not held", start, start, target_soc
         )
     if released_for == start:
         return EvBatteryWait(
             False,
             released_reason or "Battery reached its target for this morning",
             start,
-            deadline,
+            start,
             target_soc,
             soc,
         )
@@ -618,17 +682,41 @@ def ev_battery_wait(
                 else "Battery reached its target for this morning"
             ),
             start,
-            deadline,
+            start,
             target_soc,
             soc,
             target_reached=not on_peak,
         )
+    top_up_start = ev_top_up_start(
+        start, soc, target_soc, capacity_kwh, rate_kw, margin_minutes
+    )
+    minutes = round((start - top_up_start).total_seconds() / 60)
+    if started_for != start and local_now < top_up_start:
+        return EvBatteryWait(
+            False,
+            f"Car charges first; the battery top-up starts at {top_up_start:%-I:%M %p}",
+            start,
+            start,
+            target_soc,
+            soc,
+            top_up_start=top_up_start,
+            top_up_minutes=minutes,
+        )
+    shown = floor(soc)  # 99.6% toward 100% must not read "100% topping up to 100%"
     return EvBatteryWait(
         True,
-        f"Home battery {soc:.0f}% is refilling to {target_soc:.0f}% before the morning peak",
+        (
+            f"Home battery {shown}% needs the whole night to reach {target_soc:.0f}% "
+            f"by the {start:%-I:%M %p} peak; cars wait"
+            if top_up_start < start - EV_TOP_UP_WINDOW
+            else f"Home battery {shown}% is topping up to {target_soc:.0f}% "
+            f"before the {start:%-I:%M %p} peak"
+        ),
         start,
-        deadline,
+        start,
         target_soc,
         soc,
         refill_expected=not on_peak,
+        top_up_start=top_up_start,
+        top_up_minutes=minutes,
     )

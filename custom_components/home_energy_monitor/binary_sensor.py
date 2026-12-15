@@ -40,10 +40,13 @@ def _ev_wait_attrs(snapshot: HomeEnergySnapshot) -> dict[str, Any]:
         "target_percent": wait.target_soc,
         "next_peak_start": wait.next_peak_start.isoformat() if wait.next_peak_start else None,
         "wait_until": wait.deadline.isoformat() if wait.deadline else None,
+        "top_up_starts": wait.top_up_start.isoformat() if wait.top_up_start else None,
+        "top_up_minutes": wait.top_up_minutes,
         "meaning": (
-            "Car chargers pause (Charge now overrides) so the EG4 can grid-charge "
-            "the home battery before the morning peak; the EG4 stops grid-charging "
-            "once the whole house draws about 11.6 kW"
+            "The car charges first; at top_up_starts the car chargers pause "
+            "(Charge now overrides) so the EG4 can grid-charge the home battery to "
+            "the target before the morning peak. The EG4 stops grid-charging once "
+            "the whole house draws about 11.6 kW, so it cannot do both at once"
         ),
     }
 

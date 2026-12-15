@@ -36,12 +36,14 @@ HELPER_WINTER_GRID_CHARGE = "input_number.home_energy_winter_grid_charge_kw"
 WINTER_GRID_CHARGE_MIN_KW = 2
 WINTER_GRID_CHARGE_MAX_KW = 10
 
-# "Cars wait for the home battery" overnight before a morning peak. The EG4
-# stops grid-charging the battery once the whole service draws about 11.6 kW
-# (its 12 kW AC-input rating), so a 40 A car charger starves the refill.
+# "Car charges first, battery tops up last" overnight before a morning peak.
+# The EG4 stops grid-charging the battery once the whole service draws about
+# 11.6 kW (its 12 kW AC-input rating), so a 40 A car charger starves the
+# refill. The cars pause at the peak start minus the time the battery needs to
+# reach the target, plus a margin.
 HELPER_EV_WAIT_ENABLED = "input_boolean.home_energy_ev_wait_for_battery"
 HELPER_EV_WAIT_SOC = "input_number.home_energy_ev_wait_soc_percent"
-HELPER_EV_WAIT_LATEST = "input_datetime.home_energy_ev_wait_latest"
+HELPER_EV_WAIT_MARGIN = "input_number.home_energy_ev_wait_margin_minutes"
 EV_WAIT_SOC_MIN = 25
 EV_WAIT_SOC_MAX = 100
 # Cars are only held while the automatic EG4 schedule is on and was verified
@@ -50,6 +52,9 @@ EV_WAIT_SOC_MAX = 100
 EV_WAIT_SCHEDULE_MAX_AGE = timedelta(minutes=30)
 EV_WAIT_GRACE = timedelta(minutes=15)
 EV_WAIT_MIN_CHARGE_W = 500
+# How long a pause restored after an HA restart holds before the controller
+# has read the inverter back (it does so within a minute or two).
+EV_WAIT_RESTART_GRACE = timedelta(minutes=10)
 
 PEAK_ON = "input_boolean.juicebox_srp_on_peak"
 PEAK_SCHEDULE_VALID = "input_boolean.juicebox_srp_schedule_valid"

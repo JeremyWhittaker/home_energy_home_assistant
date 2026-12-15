@@ -22,6 +22,7 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
         raise ConfigEntryNotReady(str(err)) from err
 
     coordinator = HomeEnergyCoordinator(hass, entry, sources)
+    await coordinator.async_load_ev_wait()
     await coordinator.async_config_entry_first_refresh()
     hass.data.setdefault(DOMAIN, {})[entry.entry_id] = coordinator
     coordinator.energy_control = await async_setup_energy_control(hass, entry, coordinator)

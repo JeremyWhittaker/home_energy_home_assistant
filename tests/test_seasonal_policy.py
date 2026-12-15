@@ -1,7 +1,7 @@
 """Seasonal calendar boundaries and inverter admission policy scenarios."""
 
 from dataclasses import replace
-from datetime import UTC, datetime, time
+from datetime import UTC, datetime
 
 import pytest
 
@@ -14,6 +14,7 @@ from custom_components.home_energy_monitor.seasonal_policy import (
     build_profile_plan,
     desired_daily_profile,
     ev_battery_wait,
+    ev_top_up_start,
     evaluate_tariff,
     next_peak_start,
     srp_holidays,
@@ -356,10 +357,12 @@ def test_winter_grid_charge_rate_sets_both_windows_and_defaults_to_screenshot() 
 def wait(stamp: str, **changes):
     values = {
         "enabled": True,
-        "soc": 35.0,
+        "soc": 40.0,
         "soc_fresh": True,
-        "target_soc": 70.0,
-        "latest": time(23, 30),
+        "target_soc": 100.0,
+        "capacity_kwh": 28.0,
+        "rate_kw": 10.0,
+        "margin_minutes": 30.0,
         "tariff_valid": True,
         "schedule_verified": True,
     }
@@ -375,27 +378,70 @@ def test_next_peak_start_skips_weekends_and_holidays() -> None:
     assert next_peak_start(datetime(2026, 12, 15, 21)) is None
 
 
-def test_cars_wait_on_a_weeknight_until_the_battery_reaches_target() -> None:
-    decision = wait("2026-12-15T21:30:00")
-    assert decision.active
-    assert decision.next_peak_start == at("2026-12-16T05:00:00")
-    assert decision.deadline == at("2026-12-15T23:30:00")
-    assert "35%" in decision.reason and "70%" in decision.reason
-    assert not wait("2026-12-15T21:30:00", soc=70.0).active
-    assert not wait("2026-12-15T23:30:00").active  # latest wait time reached
-    assert not wait("2026-12-16T00:15:00").active
-    # Sunday night before a Monday morning peak also counts.
-    assert wait("2026-12-20T21:15:00").active
-    # Already on in the evening peak's last hour, so 21:00 has no gap, but a
-    # still-discharging battery above target on peak never latches the release.
-    assert wait("2026-12-15T20:00:00").active
-    assert wait("2026-12-15T20:59:00").active
-    on_peak_high = wait("2026-12-15T20:30:00", soc=75.0)
-    assert not on_peak_high.active and not on_peak_high.target_reached
-    assert wait("2026-12-15T21:00:00", soc=70.0).target_reached
-    # Only an off-peak wait expects the battery to be grid-charging.
-    assert wait("2026-12-15T21:30:00").refill_expected
-    assert not wait("2026-12-15T20:30:00").refill_expected
+def test_top_up_start_is_energy_over_a_cautious_rate_before_the_margins() -> None:
+    peak = at("2026-12-16T05:00:00")
+    # 60% of 28 kWh = 16.8 kWh at min(10, 8) x 0.95 = 7.6 kW -> 132.6 min,
+    # finishing 30 min margin + 15 min last-percent allowance before 05:00.
+    assert ev_top_up_start(peak, 40, 100, 28, 10, 30) == at("2026-12-16T02:02:00")
+    # Below 98% there is no last-percent allowance; a low rate is not capped.
+    # 9.8 kWh at 3.8 kW = 154.7 min before 05:00 -> 02:25:18, rounded down.
+    assert ev_top_up_start(peak, 35, 70, 28, 4, 0) == at("2026-12-16T02:25:00")
+    assert ev_top_up_start(peak, 100, 100, 28, 10, 30) == at("2026-12-16T04:15:00")
+
+
+def test_weekend_and_holiday_evenings_charge_at_four_kw_until_midnight() -> None:
+    # Full rate from 0% at 5 kW (4.75 kW effective) needs 353.7 min -> 22:21 on
+    # a weekday evening. On Sunday the 4 kW profile runs until 00:15: 19 kWh
+    # after that, 9 kWh before at 3.8 kW = 142.1 min -> 21:52.
+    weekday = ev_top_up_start(at("2026-12-16T05:00:00"), 0, 100, 28, 5, 30)
+    assert weekday == at("2026-12-15T22:21:00")
+    sunday = ev_top_up_start(at("2026-12-21T05:00:00"), 0, 100, 28, 5, 30)
+    assert sunday == at("2026-12-20T21:52:00")
+    # Thanksgiving evening (holiday) before Friday's peak behaves the same way.
+    friday = ev_top_up_start(at("2026-11-27T05:00:00"), 0, 100, 28, 5, 30)
+    assert friday == at("2026-11-26T21:52:00")
+    # The weekend profile's 4 kW counts even when the weekday setting is slower:
+    # 60% -> 100% at 2 kW: 7.6 kWh after 00:15, 3.6 kWh before at 3.8 kW -> 23:18.
+    assert ev_top_up_start(at("2026-12-21T05:00:00"), 60, 100, 28, 2, 30) == at(
+        "2026-12-20T23:18:00"
+    )
+    # A start after the switch is unaffected.
+    assert ev_top_up_start(at("2026-12-21T05:00:00"), 0, 100, 28, 10, 30) == at(
+        "2026-12-21T00:33:00"
+    )
+
+
+def test_car_charges_first_and_pauses_at_peak_minus_top_up_time() -> None:
+    evening = wait("2026-12-15T21:30:00")
+    assert not evening.active and not evening.refill_expected
+    assert evening.top_up_start == at("2026-12-16T02:02:00")
+    assert evening.reason == "Car charges first; the battery top-up starts at 2:02 AM"
+    assert evening.deadline == evening.next_peak_start == at("2026-12-16T05:00:00")
+    assert evening.top_up_minutes == 178
+    late = wait("2026-12-16T02:02:00")
+    assert late.active and late.refill_expected
+    assert late.reason == "Home battery 40% is topping up to 100% before the 5:00 AM peak"
+    # A nearly empty battery needs about four and a half hours.
+    empty = wait("2026-12-15T23:00:00", soc=0.0)
+    assert not empty.active and empty.top_up_start.strftime("%H:%M") == "00:33"
+    assert wait("2026-12-16T00:33:00", soc=0.0).active
+    # A rate too slow for the overnight window holds the cars from 21:00 and says so.
+    slow = wait("2026-12-15T21:00:00", rate_kw=2.0)
+    assert slow.active and slow.refill_expected
+    assert slow.reason == (
+        "Home battery 40% needs the whole night to reach 100% by the 5:00 AM peak; cars wait"
+    )
+    # Once paused for this morning, a recomputed later start does not restart the car.
+    risen = wait("2026-12-16T02:30:00", soc=70.0)
+    assert not risen.active
+    assert wait(
+        "2026-12-16T02:30:00", soc=70.0, started_for=at("2026-12-16T05:00:00")
+    ).active
+    assert wait("2026-12-16T02:30:00", soc=100.0).target_reached
+    # Sunday night before a Monday morning peak counts too.
+    assert wait("2026-12-21T02:30:00").active
+    # Just below the target never reads as already there.
+    assert wait("2026-12-16T04:14:00", soc=99.6).reason.startswith("Home battery 99% is")
 
 
 @pytest.mark.parametrize(
@@ -403,24 +449,25 @@ def test_cars_wait_on_a_weeknight_until_the_battery_reaches_target() -> None:
     [
         ("2026-12-15T18:00:00", {}, "Outside the overnight refill window"),
         ("2026-12-15T19:59:00", {}, "Outside the overnight refill window"),
-        ("2026-12-15T20:30:00", {"soc": 75.0}, "Battery is above its target"),
+        ("2026-12-15T20:30:00", {"soc": 75.0}, "Car charges first"),
+        ("2026-12-16T02:30:00", {"soc": 100.0}, "Battery reached its target"),
         ("2026-12-15T10:00:00", {}, "No morning peak next"),
-        ("2026-12-18T21:30:00", {}, "Outside the overnight refill window"),
-        ("2026-12-24T21:30:00", {}, "Outside the overnight refill window"),
-        ("2026-12-20T19:30:00", {}, "Outside the overnight refill window"),
-        ("2026-07-14T21:30:00", {}, "No morning peak next"),
-        ("2026-12-15T21:30:00", {"enabled": False}, "Turned off"),
-        ("2026-12-15T21:30:00", {"enabled": None}, "Turned off"),
-        ("2026-12-15T21:30:00", {"tariff_valid": False}, "SRP schedule not validated"),
-        ("2026-12-15T21:30:00", {"schedule_verified": False}, "Automatic EG4 schedule"),
-        ("2026-12-15T21:30:00", {"soc_fresh": False}, "Battery level unknown"),
-        ("2026-12-15T21:30:00", {"soc": None}, "Battery level unknown"),
-        ("2026-12-15T21:30:00", {"soc": float("nan")}, "Battery level unknown"),
-        ("2026-12-15T21:30:00", {"soc": 255.0}, "Battery level unknown"),
-        ("2026-12-15T21:30:00", {"target_soc": None}, "Target battery level"),
-        ("2026-12-15T21:30:00", {"latest": None}, "Latest wait time"),
-        # A latest time at or after the peak resolves to the previous day: never hold.
-        ("2026-12-15T21:30:00", {"latest": time(6, 0)}, "Past the latest wait time"),
+        ("2026-12-19T02:30:00", {}, "Outside the overnight refill window"),
+        ("2026-12-25T02:30:00", {}, "Outside the overnight refill window"),
+        ("2026-07-14T02:30:00", {}, "No morning peak next"),
+        ("2026-12-16T02:30:00", {"enabled": False}, "Turned off"),
+        ("2026-12-16T02:30:00", {"enabled": None}, "Turned off"),
+        ("2026-12-16T02:30:00", {"tariff_valid": False}, "SRP schedule not validated"),
+        ("2026-12-16T02:30:00", {"schedule_verified": False}, "Automatic EG4 schedule"),
+        ("2026-12-16T02:30:00", {"soc_fresh": False}, "Battery level unknown"),
+        ("2026-12-16T02:30:00", {"soc": None}, "Battery level unknown"),
+        ("2026-12-16T02:30:00", {"soc": float("nan")}, "Battery level unknown"),
+        ("2026-12-16T02:30:00", {"soc": 255.0}, "Battery level unknown"),
+        ("2026-12-16T02:30:00", {"target_soc": None}, "Target battery level"),
+        ("2026-12-16T02:30:00", {"capacity_kwh": None}, "Top-up settings are not valid"),
+        ("2026-12-16T02:30:00", {"rate_kw": 0.0}, "Top-up settings are not valid"),
+        ("2026-12-16T02:30:00", {"margin_minutes": None}, "Top-up settings are not valid"),
+        ("2026-12-16T02:30:00", {"margin_minutes": -5.0}, "Top-up settings are not valid"),
     ],
 )
 def test_cars_are_never_held_without_complete_evidence(stamp, changes, reason) -> None:
@@ -429,30 +476,27 @@ def test_cars_are_never_held_without_complete_evidence(stamp, changes, reason) -
     assert decision.reason.startswith(reason)
 
 
-def test_latest_wait_after_midnight_and_release_latch() -> None:
-    early = wait("2026-12-16T00:30:00", latest=time(1, 0))
-    assert early.active and early.deadline == at("2026-12-16T01:00:00")
-    released = wait(
-        "2026-12-15T22:30:00", soc=68.0, released_for=at("2026-12-16T05:00:00")
-    )
+def test_release_latch_and_reason() -> None:
+    released = wait("2026-12-16T02:30:00", soc=68.0, released_for=at("2026-12-16T05:00:00"))
     assert not released.active
     assert released.reason == "Battery reached its target for this morning"
     custom = wait(
-        "2026-12-15T22:30:00",
+        "2026-12-16T02:30:00",
         released_for=at("2026-12-16T05:00:00"),
         released_reason="Released: the home battery is not grid-charging",
     )
     assert not custom.active and custom.reason.startswith("Released:")
     # A release for an earlier morning does not carry over.
-    assert wait("2026-12-15T22:30:00", released_for=at("2026-12-15T05:00:00")).active
+    assert wait("2026-12-16T02:30:00", released_for=at("2026-12-15T05:00:00")).active
     assert not ev_battery_wait(
-        datetime(2026, 12, 15, 21, 30),
+        datetime(2026, 12, 16, 2, 30),
         enabled=True,
-        soc=35.0,
+        soc=40.0,
         soc_fresh=True,
-        target_soc=70.0,
-        latest=time(23, 30),
+        target_soc=100.0,
+        capacity_kwh=28.0,
+        rate_kw=10.0,
+        margin_minutes=30.0,
         tariff_valid=True,
         schedule_verified=True,
     ).active
-

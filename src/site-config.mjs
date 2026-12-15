@@ -65,7 +65,7 @@ export const helperSpecifications = Object.freeze([
     // which is also the minimum (HA starts a new helper at its minimum).
     domain: "input_number",
     id: "home_energy_winter_grid_charge_kw",
-    defaultState: 8,
+    defaultState: 10,
     config: {
       name: "Home Energy Winter Grid Charge kW",
       icon: "mdi:battery-charging-high",
@@ -77,9 +77,10 @@ export const helperSpecifications = Object.freeze([
     },
   },
   {
-    // Cars wait overnight (Charge now overrides) until the home battery reaches
-    // the target before a morning peak: the EG4 stops grid-charging once the
-    // whole house draws about 11.6 kW, which a 40 A car charge alone nearly is.
+    // Car charges first, battery tops up last: before a morning peak the cars
+    // pause (Charge now overrides) at the peak start minus the time the battery
+    // needs to reach the target. The EG4 stops grid-charging once the whole
+    // house draws about 11.6 kW, which a 40 A car charge alone nearly is.
     domain: "input_boolean",
     id: "home_energy_ev_wait_for_battery",
     defaultState: true,
@@ -91,7 +92,7 @@ export const helperSpecifications = Object.freeze([
   {
     domain: "input_number",
     id: "home_energy_ev_wait_soc_percent",
-    defaultState: 70,
+    defaultState: 100,
     config: {
       name: "Home Energy EV Wait SOC Percent",
       icon: "mdi:battery-70",
@@ -103,14 +104,18 @@ export const helperSpecifications = Object.freeze([
     },
   },
   {
-    domain: "input_datetime",
-    id: "home_energy_ev_wait_latest",
-    defaultState: "23:30:00",
+    // Extra minutes added to the calculated top-up time before the peak.
+    domain: "input_number",
+    id: "home_energy_ev_wait_margin_minutes",
+    defaultState: 30,
     config: {
-      name: "Home Energy EV Wait Latest",
-      icon: "mdi:clock-alert-outline",
-      has_date: false,
-      has_time: true,
+      name: "Home Energy EV Wait Margin Minutes",
+      icon: "mdi:timer-sand",
+      min: 0,
+      max: 120,
+      step: 5,
+      mode: "slider",
+      unit_of_measurement: "min",
     },
   },
   {

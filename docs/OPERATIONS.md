@@ -138,7 +138,7 @@ actual readback, and grid/battery power.
 
 Winter daily targets use the preserved screenshot recipe, except that the
 AC-charge power for both weekday windows comes from
-`input_number.home_energy_winter_grid_charge_kw` (whole kW, 2–10, default 8).
+`input_number.home_energy_winter_grid_charge_kw` (whole kW, 2–10, default 10).
 A missing or unavailable helper never causes a write: the controller keeps the
 inverter's current rate, or the screenshot's 2 kW if that is outside 2–10. The
 status sensor's
@@ -173,7 +173,7 @@ Turning control off alone leaves the applied schedule active; it is not rollback
 
 Before a component update, preserve an exact private copy of the affected files,
 check HA configuration, restart through the supported Core service, and require
-Core to return RUNNING and the same config entry to return loaded with backend version 0.2.4
+Core to return RUNNING and the same config entry to return loaded with backend version 0.2.5
 and its expected switch and sensors. SRP demand-audit support uses SRP 1.2.4. Compare file hashes
 as well as fresh states before claiming deployment, then follow the owner/recomposition process
 above for dashboard changes.

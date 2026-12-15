@@ -9,6 +9,7 @@ from datetime import UTC, datetime, time, timedelta
 from functools import partial
 from math import isfinite
 from statistics import mean
+from typing import Any
 
 from homeassistant.components.recorder import get_instance
 from homeassistant.components.recorder.history import get_significant_states
@@ -18,6 +19,7 @@ from homeassistant.components.recorder.statistics import (
 )
 from homeassistant.config_entries import ConfigEntry
 from homeassistant.core import HomeAssistant, State
+from homeassistant.helpers.storage import Store
 from homeassistant.helpers.update_coordinator import DataUpdateCoordinator, UpdateFailed
 from homeassistant.util import dt as dt_util
 
@@ -39,16 +41,18 @@ from .const import (
     ENPHASE_STALE_AFTER,
     EV_WAIT_GRACE,
     EV_WAIT_MIN_CHARGE_W,
+    EV_WAIT_RESTART_GRACE,
     EV_WAIT_SCHEDULE_MAX_AGE,
     EV_WAIT_SOC_MAX,
     EV_WAIT_SOC_MIN,
     HELPER_BATTERY_CAPACITY,
     HELPER_BATTERY_RESERVE,
     HELPER_EV_WAIT_ENABLED,
-    HELPER_EV_WAIT_LATEST,
+    HELPER_EV_WAIT_MARGIN,
     HELPER_EV_WAIT_SOC,
     HELPER_PEAK_IMPORT_THRESHOLD,
     HELPER_PLANNING_DISCHARGE,
+    HELPER_WINTER_GRID_CHARGE,
     PEAK_ON,
     PEAK_SCHEDULE_VALID,
     PEAK_SUMMER_END,
@@ -250,6 +254,16 @@ class HomeEnergyCoordinator(DataUpdateCoordinator[HomeEnergySnapshot]):
         self._ev_wait_released_for: datetime | None = None
         self._ev_wait_release_reason: str | None = None
         self._ev_wait_released_target: float | None = None
+        # Morning peak for which the cars already paused; the pause holds until
+        # the target even if the recomputed top-up start moves later.
+        self._ev_wait_started_for: datetime | None = None
+        self._ev_wait_started_target: float | None = None
+        # Both latches survive an HA restart, so a restart mid-top-up does not
+        # replan and briefly restart a paused car.
+        self._ev_wait_store: Store = Store(hass, 1, f"{DOMAIN}_ev_wait_{entry.entry_id}")
+        self._ev_wait_saved: dict[str, Any] | None = None
+        self._ev_wait_restored_for: datetime | None = None
+        self._ev_wait_loaded_at: datetime | None = None
         self._ev_wait_since: datetime | None = None
         self._ev_wait_last_charge: datetime | None = None
         self._tigo_alignment_skew_seconds: float | None = None
@@ -267,6 +281,99 @@ class HomeEnergyCoordinator(DataUpdateCoordinator[HomeEnergySnapshot]):
             return float(value)
         except (TypeError, ValueError):
             return default
+
+    def _ev_wait_rate_kw(self) -> float | None:
+        """Planning rate: the lower of the requested and the last verified rate.
+
+        The rate helper is applied within a minute, but a blocked or failed
+        write leaves the older rate in the inverter. None (no hold) when
+        neither is known, rather than a guess that could hold a car all night.
+        """
+        helper = _to_number(self._state(HELPER_WINTER_GRID_CHARGE))
+        requested = float(round(helper)) if helper is not None and 2 <= helper <= 10 else None
+        applied = getattr(getattr(self, "energy_control", None), "applied_winter_ac_kw", None)
+        usable = isinstance(applied, (int, float)) and not isinstance(applied, bool)
+        verified = float(applied) if usable and applied > 0 else None
+        known = [rate for rate in (requested, verified) if rate is not None]
+        return min(known) if known else None
+
+    def _ev_wait_latches(self) -> dict[str, Any]:
+        def stamp(value: datetime | None) -> str | None:
+            return value.isoformat() if value is not None else None
+
+        return {
+            "started_for": stamp(self._ev_wait_started_for),
+            "started_target": self._ev_wait_started_target,
+            "released_for": stamp(self._ev_wait_released_for),
+            "release_reason": self._ev_wait_release_reason,
+            "released_target": self._ev_wait_released_target,
+        }
+
+    async def async_load_ev_wait(self) -> None:
+        """Restore tonight's pause and release latches after an HA restart."""
+        try:
+            data = await self._ev_wait_store.async_load() or {}
+        except Exception:  # noqa: BLE001 - a bad file only loses the latches
+            _LOGGER.warning("Could not read the EV wait latches; starting fresh")
+            data = {}
+        if not isinstance(data, dict):
+            data = {}
+
+        def when(key: str) -> datetime | None:
+            value = data.get(key)
+            parsed = dt_util.parse_datetime(value) if isinstance(value, str) else None
+            return parsed if parsed is not None and parsed.tzinfo is not None else None
+
+        def number(key: str) -> float | None:
+            value = data.get(key)
+            if isinstance(value, bool) or not isinstance(value, (int, float)):
+                return None
+            return float(value)
+
+        reason = data.get("release_reason")
+        self._ev_wait_started_for = when("started_for")
+        self._ev_wait_started_target = number("started_target")
+        self._ev_wait_released_for = when("released_for")
+        self._ev_wait_release_reason = reason if isinstance(reason, str) else None
+        self._ev_wait_released_target = number("released_target")
+        self._ev_wait_restored_for = self._ev_wait_started_for
+        self._ev_wait_loaded_at = dt_util.utcnow()
+        self._ev_wait_saved = self._ev_wait_latches()
+
+    async def _async_save_ev_wait(self) -> None:
+        latches = self._ev_wait_latches()
+        if latches == self._ev_wait_saved:
+            return
+        try:
+            await self._ev_wait_store.async_save(latches)
+        except Exception:  # noqa: BLE001 - retried on the next change
+            _LOGGER.warning("Could not save the EV wait latches")
+            return
+        self._ev_wait_saved = latches
+
+    def _ev_restart_grace(self, now: datetime) -> bool:
+        """Keep a pause restored from storage while the controller re-verifies.
+
+        After an HA restart the controller first reads the inverter back within
+        a minute or two; the inverter keeps its schedule meanwhile. Without
+        this the restored pause would drop and the car restart briefly. The
+        no-charging release still applies.
+        """
+        control = getattr(self, "energy_control", None)
+        return bool(
+            self._ev_wait_restored_for is not None
+            and self._ev_wait_restored_for == self._ev_wait_started_for
+            and self._ev_wait_loaded_at is not None
+            and timedelta(0) <= now - self._ev_wait_loaded_at <= EV_WAIT_RESTART_GRACE
+            and (
+                control is None
+                or (
+                    getattr(control, "enabled", False) is True
+                    and getattr(control, "recovery_required", False) is not True
+                    and getattr(control, "last_verified", None) is None
+                )
+            )
+        )
 
     def _ev_schedule_verified(self, now: datetime) -> bool:
         """The automatic EG4 schedule is on and its settings were read back recently.
@@ -293,10 +400,13 @@ class HomeEnergyCoordinator(DataUpdateCoordinator[HomeEnergySnapshot]):
         soc: float | None,
         soc_fresh: bool,
         battery_w: float | None = None,
+        capacity_kwh: float | None = None,
     ) -> EvBatteryWait:
-        """Overnight request for car chargers to let the home battery refill.
+        """Overnight request for car chargers to let the home battery top up.
 
         ``battery_w`` is the raw EG4 battery power (positive = charging).
+        The planning rate is the lower of the winter grid-charge helper and the
+        rate last verified in the inverter (see :meth:`_ev_wait_rate_kw`).
         """
         target = _to_number(self._state(HELPER_EV_WAIT_SOC))
         if target is not None and not EV_WAIT_SOC_MIN <= target <= EV_WAIT_SOC_MAX:
@@ -317,18 +427,43 @@ class HomeEnergyCoordinator(DataUpdateCoordinator[HomeEnergySnapshot]):
         ):
             # A changed target re-opens tonight's decision.
             self._ev_wait_released_for = self._ev_wait_release_reason = None
+        enabled = _bool_state(self._state(HELPER_EV_WAIT_ENABLED))
+        # Only an explicit off or a valid new target replans the night: a helper
+        # still loading at boot must not erase a restored pause.
+        if enabled is False:
+            self._ev_wait_started_for = self._ev_wait_started_target = None
+            self._ev_wait_released_for = self._ev_wait_release_reason = None
+            self._ev_wait_released_target = None
+        elif (
+            self._ev_wait_started_for is not None
+            and target is not None
+            and target != self._ev_wait_started_target
+        ):
+            self._ev_wait_started_for = self._ev_wait_started_target = None
         decision = ev_battery_wait(
             now,
-            enabled=_bool_state(self._state(HELPER_EV_WAIT_ENABLED)),
+            enabled=enabled,
             soc=soc,
             soc_fresh=soc_fresh,
             target_soc=target,
-            latest=_parse_time(self._state(HELPER_EV_WAIT_LATEST)),
+            capacity_kwh=(
+                capacity_kwh
+                if capacity_kwh is not None
+                else self._options().battery_capacity_kwh
+            ),
+            rate_kw=self._ev_wait_rate_kw(),
+            margin_minutes=_to_number(self._state(HELPER_EV_WAIT_MARGIN)),
             tariff_valid=tariff_valid,
-            schedule_verified=self._ev_schedule_verified(now),
+            schedule_verified=(
+                self._ev_schedule_verified(now) or self._ev_restart_grace(now)
+            ),
             released_for=self._ev_wait_released_for,
             released_reason=self._ev_wait_release_reason,
+            started_for=self._ev_wait_started_for,
         )
+        if decision.active and decision.refill_expected:
+            self._ev_wait_started_for = decision.next_peak_start
+            self._ev_wait_started_target = target
         if decision.target_reached:
             self._ev_wait_released_for = decision.next_peak_start
             self._ev_wait_release_reason = None
@@ -781,7 +916,9 @@ class HomeEnergyCoordinator(DataUpdateCoordinator[HomeEnergySnapshot]):
                 soc_percent,
                 bool(battery_source_fresh and runtime is True and connection_lost is False),
                 raw_battery_w if battery_source_fresh else None,
+                options.battery_capacity_kwh,
             )
+            await self._async_save_ev_wait()
             calculation = calculate_live(
                 LiveInputs(
                     eg4_pv_w=_power_w(self._state(self.sources.eg4_pv_power)),
